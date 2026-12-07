@@ -56,11 +56,13 @@ class TestNarrative(unittest.TestCase):
         step = self.t["2_same_source_rewalk"]
         orig = step["three_order_batch_original_decls"]
         same = step["three_order_batch_same_source"]
-        # Same 3-order batch, same live state; only declarations differ.
-        # Original declarations serve all 3 (128 live bytes over 3 fresh pools);
-        # collapsed declarations to one shared pool serve only 1.
+        # Same 3-order batch, replayed from the ORIGINAL batch stock (before its
+        # first collection); only declarations differ.  Original declarations
+        # serve all 3 (three distinct fresh boxes); collapsed declarations put
+        # both chassis on one fresh 64-byte box, which fills only two of the
+        # three 32-byte orders.
         self.assertEqual(orig["orders_served"], 3)
-        self.assertEqual(same["orders_served"], 1)
+        self.assertEqual(same["orders_served"], 2)
         # Under collapse it stops because the one shared source is exhausted.
         self.assertTrue(any("stop_after" in r for r in same["trace"]))
 

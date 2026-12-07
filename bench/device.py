@@ -145,13 +145,24 @@ def _counterfactual_orders(
     decls: DeclarationBook,
     length_bytes: int,
     n_orders: Optional[int] = None,
+    *,
+    source_book: Optional[ReserveBook] = None,
 ) -> dict:
     """Re-walk a batch from a point-in-time snapshot under other declarations.
+
+    ``source_book`` selects which stock account the replay starts from.  The
+    *original batch* is replayed from the engine's pre-collection origin
+    snapshot (``engine.origin_snapshot()``): replaying the original order list
+    must begin before its first collection, with none of the live debits
+    applied.  Omit it to replay against the current live stock instead -- that
+    is the "how much is issuable right now" account.
 
     ``n_orders`` bounds the walk (e.g. exactly the 3 batch orders); ``None``
     drains until capacity is exhausted so the full count is visible.
     """
-    snapshot = source_engine.reserves.clone()
+    snapshot = (
+        source_book.clone() if source_book is not None else source_engine.reserves.clone()
+    )
     probe = IssuanceEngine(snapshot, decls, method=source_engine.method)
     probe.paused = set(source_engine.paused)
     limit = n_orders if n_orders is not None else 10_000
@@ -219,27 +230,38 @@ def run_narrative(
         }
     )
 
-    # Baseline: how many total orders this batch could serve before we touch
-    # the declarations (so step 2's change is isolated).
-    baseline_orders = _counterfactual_orders(engine, engine.declarations, L)
+    # Baseline: how many orders this batch could have served from its original
+    # stock before any collection (so step 2's declaration change is isolated
+    # from the live debits).  This is the "original batch" account; the live
+    # balance reported by checkpoints is the separate "right now" account.
+    origin = engine.origin_snapshot()
+    baseline_orders = _counterfactual_orders(
+        engine, engine.declarations, L, source_book=origin
+    )
     out.append(
         {
             "step": "1b_baseline_capacity",
             "declarations": "initial (different boxes)",
+            "balance_basis": "original batch stock (before any collection)",
             **baseline_orders,
         }
     )
 
     # -- 2) Change ONLY declarations: both chassis now name the SAME box ----
     same = _same_source_declarations(epoch)
-    # Re-walk the SAME 3-order batch from the identical live state (after the
-    # first two orders), under two declaration sets.  Only declarations differ;
-    # the point-in-time clone means neither probe spends step 3's material.
+    # Re-walk the SAME 3-order batch under two declaration sets.  Both replays
+    # start from the ORIGINAL batch stock -- the snapshot before its first
+    # collection -- so no prior live debit is read into the starting balance;
+    # neither probe spends step 3's material either.
     #   (a) original declarations -> how many of the 3 can be served?
     #   (b) same-source declarations -> how many of the 3 can be served?
-    #   (c) same-source, drained -> total remaining issuable capacity.
-    orig_batch = _counterfactual_orders(engine, engine.declarations, L, n_orders=3)
-    same_batch = _counterfactual_orders(engine, same, L, n_orders=3)
+    #   (c) same-source against the CURRENT live stock -> what is issuable now.
+    orig_batch = _counterfactual_orders(
+        engine, engine.declarations, L, n_orders=3, source_book=origin
+    )
+    same_batch = _counterfactual_orders(
+        engine, same, L, n_orders=3, source_book=origin
+    )
     same_total = _counterfactual_orders(engine, same, L)
     engine.replace_declarations(same)
     cp_same = runner.checkpoint("same-source", L)
@@ -309,6 +331,188 @@ def run_narrative(
                 before.independent_bytes == after.independent_bytes
                 and before.dependent_bytes == after.dependent_bytes
             ),
+        }
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Two teaching points, one merged material source (independent accounts)
+# ---------------------------------------------------------------------------
+
+
+def run_shared_source_scenario(L: int = DEFAULT_LENGTH) -> List[dict]:
+    """Show two independent teaching points sharing one merged source.
+
+    The afternoon brings a single common batch on top of a legacy batch; the
+    two points each hold one already-accepted normal commitment, and point A
+    then files a heavier run of compliant applications.  The desk carves each
+    point's non-negotiable floor out of the merged source and lists the
+    lendable remainder as a separate public surplus, so:
+
+    * each point has a *success* case (its commitment and its own floor) and a
+      *restricted* case (floor and surplus both exhausted -> queued/refused);
+    * a point running through its own share never debits the other point;
+    * waiting positions, the original signed receipts, and how free room was
+      booked are all queryable;
+    * a legal re-claim still completes and never re-occupies quota.
+    """
+    from .desk import build_shared_desk, Commitment
+
+    out: List[dict] = []
+
+    # Merged source: a 64-byte legacy box plus the 128-byte afternoon batch =
+    # 192 bytes (six L-slots).  Each point is guaranteed two slots (64 bytes);
+    # the two un-carved slots (64 bytes) are the lendable public surplus.
+    engine, ledger, desk = build_shared_desk(
+        pools={("legacy-box", 1): 2 * L, ("afternoon-box", 1): 4 * L},
+        floors={"point-A": 2 * L, "point-B": 2 * L},
+    )
+
+    # -- Source ledger: the original batch boundary and the current one ------
+    c_a = Commitment("C-OLD-A", "point-A", L)
+    c_b = Commitment("C-OLD-B", "point-B", L)
+    ledger.register_version(
+        "v1-legacy",
+        "original",
+        original_application_bytes=2 * L,
+        floor_bytes=4 * L,
+        surplus_bytes=0,
+    )
+    ledger.add_commitment("v1-legacy", c_a)
+    ledger.add_commitment("v1-legacy", c_b)
+    ledger.register_version(
+        "v2-afternoon",
+        "current",
+        original_application_bytes=2 * L,
+        floor_bytes=4 * L,
+        surplus_bytes=2 * L,
+    )
+    out.append(
+        {
+            "step": "shared_boundaries",
+            "boundaries": [b.as_dict() for b in ledger.boundaries()],
+            "note": "original batch vs current actions kept as separate versions",
+        }
+    )
+
+    # -- Each point's accepted normal commitment is served first -------------
+    old_a = desk.claim("point-A", L, ticket_id="TK-OLD-A", commitment=c_a)
+    old_b = desk.claim("point-B", L, ticket_id="TK-OLD-B", commitment=c_b)
+    out.append(
+        {
+            "step": "shared_original_commitments",
+            "point_A": {
+                "ticket": old_a.ticket_id,
+                "status": old_a.status,
+                "funded_from": old_a.funded_from,
+                "receipt": old_a.issued.receipt,
+                "pool": f"{old_a.issued.basis[0][0]}@{old_a.issued.basis[0][1]}",
+            },
+            "point_B": {
+                "ticket": old_b.ticket_id,
+                "status": old_b.status,
+                "funded_from": old_b.funded_from,
+                "receipt": old_b.issued.receipt,
+                "pool": f"{old_b.issued.basis[0][0]}@{old_b.issued.basis[0][1]}",
+            },
+            "boundary_after": ledger.boundary("v2-afternoon").as_dict(),
+        }
+    )
+
+    # -- Point A's heavier run: floor, then surplus, then restricted ---------
+    a_floor = desk.claim("point-A", L, ticket_id="TK-A-1")
+    a_surplus_1 = desk.claim("point-A", L, ticket_id="TK-A-2")
+    a_surplus_2 = desk.claim("point-A", L, ticket_id="TK-A-3")
+    a_queued = desk.claim("point-A", L, ticket_id="TK-A-4")
+    out.append(
+        {
+            "step": "shared_point_A_heavy_run",
+            "claims": [
+                {"ticket": t.ticket_id, "status": t.status, "funded_from": t.funded_from}
+                for t in (a_floor, a_surplus_1, a_surplus_2, a_queued)
+            ],
+            "waiting_position_of_restricted": desk.queue_position(a_queued.ticket_id),
+            "account_view": desk.account_view("point-A"),
+        }
+    )
+
+    # -- Point B at the same entry point: its stored floor is protected ------
+    b_floor = desk.claim("point-B", L, ticket_id="TK-B-1")
+    b_refused_ticket, b_refusal = desk.try_claim("point-B", L, ticket_id="TK-B-2")
+    # A legal re-claim by B still completes, with no new quota occupied.
+    live_before = engine.independent_bytes()
+    b_refetch = desk.refetch("TK-B-1")
+    live_after = engine.independent_bytes()
+    out.append(
+        {
+            "step": "shared_point_B_protected",
+            "successful_claim": {
+                "ticket": b_floor.ticket_id,
+                "status": b_floor.status,
+                "funded_from": b_floor.funded_from,
+                "receipt": b_floor.issued.receipt,
+            },
+            "restricted_claim": b_refusal.as_dict(),
+            "refusal_names_only_own_account": b_refusal.reason.count("point-B") == 1
+            and "point-A" not in b_refusal.reason,
+            "legal_reclaim": {
+                "same_receipt": b_refetch.issued.receipt == b_floor.issued.receipt,
+                "no_new_quota_occupied": live_before == live_after,
+            },
+            "account_view": desk.account_view("point-B"),
+        }
+    )
+
+    # -- Isolation under a declaration-only change to the common source ------
+    # Re-name the upstream on the shared pools (same pool keys, different
+    # literal names): provenance and every account's stored quota are untouched.
+    renamed = DeclarationBook()
+    for cid, feed in engine.declarations.all_feeds():
+        renamed.set(
+            ChassisDeclaration(
+                chassis_id=cid,
+                feeds=(
+                    Feed(
+                        source_name=feed.source_name + "-relabel",
+                        pool_id=feed.pool_id,
+                        epoch=feed.epoch,
+                        synthetic=feed.synthetic,
+                    ),
+                ),
+            )
+        )
+    b_view_before = desk.account_view("point-B")
+    engine.replace_declarations(renamed)
+    b_view_after = desk.account_view("point-B")
+    out.append(
+        {
+            "step": "shared_declaration_only_change",
+            "point_B_quota_unchanged": b_view_before == b_view_after,
+            "physical_stock_unchanged": engine.independent_bytes()
+            + engine.drawn_bytes_total()
+            == 6 * L,
+            "account_view": b_view_after,
+        }
+    )
+
+    # -- Queue inspection: positions and the original receipts survive -------
+    out.append(
+        {
+            "step": "shared_queue_state",
+            "queue": [
+                {
+                    "ticket": t.ticket_id,
+                    "account": t.account_id,
+                    "position": desk.queue_position(t.ticket_id),
+                    "length_bytes": t.length_bytes,
+                }
+                for t in desk.queued()
+            ],
+            "original_receipts_still_valid": {
+                "point-A": desk.ticket("TK-OLD-A").issued.receipt,
+                "point-B": desk.ticket("TK-OLD-B").issued.receipt,
+            },
         }
     )
     return out

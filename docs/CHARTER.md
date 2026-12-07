@@ -105,9 +105,15 @@ rack-2 -> C.
    (A:1 fragment, B:1 fragment, C:2). A baseline re-walk of a 3-order batch
    serves all 3.
 2. **Only the declarations change.** Make rack-1 and rack-2 both name box A
-   (literal names kept different). Re-walking the *same* batch from the *same*
-   live state now serves **1** order, not 3 -- the shared box is one source.
-   This is the "same noise box" collapse.
+   (literal names kept different). Re-walking the *same original batch* from
+   its starting stock -- the snapshot taken **before the batch's first
+   collection**, so none of the live debits are read into the starting balance
+   -- serves **2** of the 3 orders, not 3: one fresh 64-byte shared box fills
+   two 32-byte orders and is then exhausted. This is the "same noise box"
+   collapse. Separately, the *live* balance at that moment (the post-debit
+   account) shows only **1** order still issuable, because the live box A has
+   just its 32-byte fragment left. The original-batch account and the live
+   account are two different ledgers and must not be conflated.
 3. **Restore sources, increase only the next length.** With sources restored,
    `ORD-3` at `2*L = 64` bytes. `independent_bytes` stays 128 (raw volume
    unchanged) but `max_independent_orders(64)` drops to 1 -- only C can cover
@@ -117,6 +123,24 @@ rack-2 -> C.
    (`engine.refetch("ORD-3")`): the **same** receipt and **same** material come
    back, and the remaining balance is the **true live** balance. Nothing is
    re-spent -- receipt lookup is idempotent.
+
+### 6a. The two ledgers, and why a rewalk starts before its first collection
+
+The bench keeps two distinct accounts for any batch (see
+`bench/device.py:run_narrative` and `IssuanceEngine.origin_snapshot`):
+
+* the **original-batch ledger** -- the stock as it stood before the batch's
+  first collection. Replaying the original order list always starts here, so a
+  declaration change is judged on the batch's own starting balance, never on
+  balances already debited by later live orders;
+* the **live-balance ledger** -- the current stock after every real draw, which
+  is what `balance()` and a re-fetch's `remaining` report.
+
+Reusing the live snapshot for an original-batch replay would make a shared
+source look smaller than it really was (the rewalk would inherit debits it was
+supposed to predate). The counterfactual probe in `_counterfactual_orders`
+therefore takes an explicit source book: the origin snapshot for an
+original-batch replay, the live book for "what is issuable right now".
 
 ## 7. Receipts and re-claims
 
@@ -136,6 +160,48 @@ same order number never double-spends; sending the same order number with a
   the bench deduplicates by pool identity, not by name or bytes.
 * No cryptographic-security claim is made; the combiner is a structural
   contract, not a proof.
+
+## 9. Two teaching points, one merged source (the allocation desk)
+
+Two teaching points may hold **independent accounts** over the *same* merged
+material source. The desk in `bench/desk.py` (scenario
+`run_shared_source_scenario`) guarantees that one point exhausting its own
+share can never stall the other. It keeps three quantities separate:
+
+| Quantity | Meaning |
+|---|---|
+| **Private floor** (`Account.floor_bytes`) | Bytes carved out for one account. No other account's draw -- including public-surplus draws -- can consume it. |
+| **Public surplus** (`surplus_bytes`) | The un-carved remainder of the merged source. Either account may borrow it while it lasts; it is lent, not guaranteed. |
+| **Queue** | A claim that neither the account's floor nor the current surplus can fund keeps a queryable waiting position instead of vanishing. |
+
+Rules the desk enforces:
+
+* **New claims are judged against the current source boundary.** A
+  `SourceLedger` records, per version, the physical capacity present before and
+  after the merge, the original applications, and the still-valid signed
+  commitments, and emits a `SourceBoundary` whose `cashable_bytes` is physical
+  stock minus outstanding commitments. The original batch (`kind="original"`)
+  and later on-demand actions (`kind="current"`) are distinct versions.
+* **A draw debits only the drawing account's own bucket.** A surplus draw
+  reduces the shared surplus; a floor draw reduces only that account's floor.
+  Serving a signed commitment releases its lock on every boundary.
+* **Re-fetch occupies no quota.** Re-querying a served ticket returns the same
+  receipt/material against the true live balance and books nothing new; a
+  queued ticket has no material to return and is refused until funded.
+* **A public refusal names only its own account.** The slip states that
+  account's remaining floor and the remaining surplus; it never names the other
+  point.
+* **A declaration-only change touches nothing.** Relabeling the upstream names
+  while keeping the same `(pool_id, epoch)` keys leaves both accounts' stored
+  quotas and the physical stock unchanged.
+
+The worked scenario uses a 64-byte legacy box plus a 128-byte afternoon batch
+(192 bytes = six 32-byte slots): each point is guaranteed two slots and the
+other two slots are the lendable surplus. After both old commitments are
+served, point A's heavier run spends its floor then both surplus slots and
+queues; point B, arriving at the same entry point, still draws its own floor,
+is refused only once that and the surplus are gone, and completes a legal
+re-claim with no new quota.
 
 ---
 

@@ -28,6 +28,10 @@ On top of that rule it implements the accepted methods and the serving state:
   already-issued receipts stay valid.
 * **Idempotent re-claim**: re-query by order number returns the *same* receipt
   and material plus the true live balance, with no double-spend.
+* **Shared-source allocation desk**: two independent teaching-point accounts
+  over one merged source -- per-account guaranteed floors, a separate lendable
+  public surplus, a queryable queue, and account-local refusals. One point
+  exhausting its own share can never debit the other point's floor.
 
 ## Layout
 
@@ -37,9 +41,12 @@ bench/reserve.py    physical pools of prefabricated bits; deterministic slices
 bench/ledger.py     idempotent consumption marks (no bit comparison)
 bench/combiner.py   the written combiner contract + structural combine
 bench/engine.py     IssuanceEngine: pool classification, balances, Method A/B
-bench/device.py     the four-step narrative + pause + combiner demos
+bench/desk.py       shared-source desk: floors, public surplus, queue, boundaries
+bench/device.py     the four-step narrative + pause + combiner + shared desk
 bench/cli.py        command-line entry point
 tests/test_bench.py property tests
+tests/test_desk.py  shared-source allocation desk tests
+known_issues/       regression tests for the batch-replay and split-stock bugs
 docs/CHARTER.md     the contract handed to the receiving lab
 ```
 
@@ -54,7 +61,10 @@ python3 -m unittest discover -s tests -v
 
 The narrative prints, in order: the two real orders, the baseline capacity, the
 same-source collapse (only declarations changed), the restore-and-bigger-length
-balance check, and the lost-reply re-fetch.
+balance check, and the lost-reply re-fetch. The same-source rewalk reads the
+**original-batch** snapshot (before its first collection) so prior live debits
+cannot be mistaken for the batch's starting balance; the live balance is
+reported separately and is what a re-fetch returns.
 
 ## The promise, precisely
 

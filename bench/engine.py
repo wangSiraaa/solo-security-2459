@@ -115,6 +115,11 @@ class IssuanceEngine:
         self.paused: set[PoolKey] = set()
         self.records: Dict[str, OrderRecord] = {}
         self._seq = 0
+        # The stock as it stood before the very first collection.  The "original
+        # batch" ledger is replayed against this snapshot so a rewalk never
+        # inherits debits taken by later live orders; the live balance ledger is
+        # always computed from ``self.reserves`` instead.
+        self._origin = reserves.clone()
 
     # ==================================================================
     # Pool classification
@@ -240,15 +245,39 @@ class IssuanceEngine:
         self._seq += 1
         return f"ORD-{self._seq:04d}"
 
+    def origin_snapshot(self) -> ReserveBook:
+        """Point-in-time clone of the stock *before any collection*.
+
+        Replaying the original batch must start at this balance, not at the
+        current (debit-affected) live balance.  The returned book is a fresh
+        clone, so probes spend against their own copy.
+        """
+        return self._origin.clone()
+
     def _pick_head(self, length_bytes: int, exclude: Sequence[PoolKey] = ()) -> PoolKey:
         candidates = [k for k in self.independent_pools(length_bytes) if k not in exclude]
         if not candidates:
             raise IssuanceError(
                 "no accepted, unpaused source can cover the requested length"
             )
-        # Prefer the pool with the most live bytes (reduces fragmentation);
-        # deterministic tie-break by pool key.
-        candidates.sort(key=lambda k: (-self.reserves.get(k).live(), k))
+        # Selection rule (a deterministic "first-fit" over the provenance tree):
+        #   1. Pools that still hold *two or more* full orders go first.  With
+        #      several equally fresh sources this keeps each full-length draw on
+        #      a different source, so two orders of L genuinely come from two
+        #      pools even when they have identical byte counts.
+        #   2. Among those, and once no pool can fit two full orders, prefer the
+        #      smallest pool that can still cover the draw.  This packs partial
+        #      collections back into the fragments of the pool already opened
+        #      for them, so a sheet collected in pieces is byte-identical to the
+        #      same sheet collected whole.
+        #   3. Deterministic tie-break by pool key.
+        candidates.sort(
+            key=lambda k: (
+                0 if self.reserves.get(k).live() >= 2 * length_bytes else 1,
+                self.reserves.get(k).live(),
+                k,
+            )
+        )
         return candidates[0]
 
     def issue(self, length_bytes: int, order_id: Optional[str] = None) -> Issued:

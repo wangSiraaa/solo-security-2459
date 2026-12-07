@@ -14,6 +14,17 @@ from .engine import IssuanceEngine, IssuanceError, Issued, OrderRecord, PoolKey,
 from .ledger import Draw, IndependenceLedger
 from .reserve import BatchKey, Reserve, ReserveBook
 from .device import Checkpoint, ScenarioRunner, run_narrative, standard_bench
+from .desk import (
+    Account,
+    AllocationDesk,
+    AllocationError,
+    Commitment,
+    RefusalReceipt,
+    SourceBoundary,
+    SourceLedger,
+    Ticket,
+    build_shared_desk,
+)
 
 __all__ = [
     "CombinerContract",
@@ -36,4 +47,13 @@ __all__ = [
     "ScenarioRunner",
     "run_narrative",
     "standard_bench",
+    "Account",
+    "AllocationDesk",
+    "AllocationError",
+    "Commitment",
+    "RefusalReceipt",
+    "SourceBoundary",
+    "SourceLedger",
+    "Ticket",
+    "build_shared_desk",
 ]

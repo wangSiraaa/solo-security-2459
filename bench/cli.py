@@ -9,6 +9,7 @@ from .device import (
     run_combiner_demo,
     run_narrative,
     run_pause_scenario,
+    run_shared_source_scenario,
     standard_bench,
 )
 
@@ -29,6 +30,7 @@ def main(argv=None) -> int:
     transcript = run_narrative(engine, runner, length=args.length)
 
     if args.all:
+        transcript += run_shared_source_scenario(args.length)
         transcript += run_pause_scenario(args.length)
         transcript += run_combiner_demo()
 

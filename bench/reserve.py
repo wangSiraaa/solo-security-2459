@@ -20,20 +20,25 @@ BatchKey = Tuple[str, int]  # (source_id, epoch)
 
 
 def _expand(seed: bytes, offset: int, nbytes: int) -> bytes:
-    """Deterministic prefabricated bit string for a slice of a reserve."""
+    """Deterministic prefabricated bit string for a slice of a reserve.
+
+    The keystream is a pure function of *absolute position*: byte ``k`` of a
+    reserve is always the same byte no matter how collections are chunked.  That
+    is what makes a sheet collected in pieces (e.g. two 4-byte draws)
+    byte-identical to the same sheet collected whole (one 8-byte draw): each
+    draw is just the matching slice of one continuous position stream.
+    """
     out = bytearray()
     block = 0
-    while len(out) < nbytes:
+    while len(out) < offset + nbytes:
         h = hashlib.sha256(
             seed
-            + b"|"
-            + offset.to_bytes(8, "big")
             + b"|"
             + block.to_bytes(8, "big")
         ).digest()
         out += h
         block += 1
-    return bytes(out[:nbytes])
+    return bytes(out[offset:offset + nbytes])
 
 
 @dataclass
